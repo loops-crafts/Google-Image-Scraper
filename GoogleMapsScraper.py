@@ -7,18 +7,22 @@ GoogleImageScraper.py in this repo searches Google Images by keyword. This file 
 
 1. Opens the business's Google Maps link and reads its name, category and address.
 2. Opens the business's photo gallery and collects the photo addresses.
-3. For each country, searches Google Maps for "<category> in <country>", takes the businesses listed and
-   reads each one's photos the same way. The wanted number of competitors is shared evenly over the countries.
+3. For each country, searches Google Maps for "<topic or category> in <country>" and goes down the list. A listed
+   business is kept as a competitor only when
+     - it is the same kind of business: its Google category is the same as the business's, or its category or name
+       contains a word of the topic (so a search for drainage does not bring in plumbers), and
+     - it has at least --min-photos photos.
+   The wanted number of competitors is shared evenly over the countries.
 
 Nothing is downloaded here. The result is one JSON file with photo addresses (without their size suffix; add
 "=w1200" to fetch one 1200 px wide):
-    {"own": place, "competitors": [place, ...], "notes": ["GB: 12 competitors with photos found, 15 wanted"]}
+    {"own": place, "competitors": [place, ...], "notes": ["GB: 12 of 15 competitors found. 80 listed: ..."]}
     place = {"name", "category", "address", "country", "url", "place_id", "photos": [address, ...]}
 
 Usage:
     pip install playwright && playwright install chromium
     python GoogleMapsScraper.py --link https://maps.app.goo.gl/... --countries "GB=United Kingdom;IE=Ireland" \
-        --quantity 30 --per 40 --out result.json
+        --quantity 30 --per 40 --min-photos 30 --topic drainage --out result.json
 
 Progress is printed as "STAGE: ..." lines, a failure as one "ERROR: ..." line with exit code 1.
 Set CHROME_PATH to use a Chromium that Playwright did not install itself. --headed shows the browser.
@@ -58,6 +62,26 @@ COLLECT = """(sel) => {
   }
   return out;
 }"""
+
+
+# Words that say nothing about the trade, left out when matching a competitor to the topic or category.
+PLAIN = {"service", "services", "company", "contractor", "contractors", "shop", "store", "agency", "supplier", "specialist",
+         "specialists", "consultant", "local", "business", "with", "from", "near", "best", "limited"}
+MAX_LISTED = 120  # Google Maps lists about this many businesses for one search
+
+
+def stems(text):
+    """The telling words of a topic or category, cut to 5 letters so drain, drains and drainage all match."""
+    return list(dict.fromkeys(w[:5] for w in re.findall(r"[a-z]{4,}", (text or "").lower()) if w not in PLAIN))
+
+
+def same_trade(place, own_category, wanted):
+    """True when a listed business is the same kind of business as the one we started from."""
+    category = place["category"].strip().lower()
+    if not wanted:
+        return category == own_category.strip().lower()
+    words = re.findall(r"[a-z]{4,}", f"{category} {place['name'].lower()}")
+    return any(w.startswith(st) for w in words for st in wanted)
 
 
 class Blocked(Exception):
@@ -154,8 +178,8 @@ def gallery_photos(page, per):
     return (photos or hero[:1])[:per]
 
 
-def read_place(page, url, per):
-    """One business: its details and photo addresses. None when the page is not a business."""
+def open_place(page, url):
+    """One business's details, without its photos. None when the page is not a business."""
     goto(page, url)
     try:
         page.locator(NAME).first.wait_for(state="visible", timeout=20000)
@@ -168,16 +192,13 @@ def read_place(page, url, per):
     address = ""
     if page.locator(ADDRESS).count():
         address = (page.locator(ADDRESS).first.get_attribute("aria-label") or text_of(page, ADDRESS)).replace("Address:", "").strip()
-    out = {"name": name[:120], "category": text_of(page, CATEGORY)[:80], "address": address[:200], "country": "",
-           "url": page.url[:500], "place_id": place_id(page.url)}
-    out["photos"] = gallery_photos(page, per)
-    return out
+    return {"name": name[:120], "category": text_of(page, CATEGORY)[:80], "address": address[:200], "country": "",
+            "url": page.url[:500], "place_id": place_id(page.url), "photos": []}
 
 
-def search(page, category, country_code, country_name, want):
-    """Google Maps links of businesses listed for "<category> in <country>", in Google's order."""
-    query = urllib.parse.quote(f"{category} in {country_name}")
-    goto(page, f"https://www.google.com/maps/search/{query}?hl=en&gl={country_code.lower()}")
+def listed(page, query, country_code, limit=MAX_LISTED):
+    """Google Maps links of the businesses listed for one search, in Google's order."""
+    goto(page, f"https://www.google.com/maps/search/{urllib.parse.quote(query)}?hl=en&gl={country_code.lower()}")
     try:
         page.wait_for_selector(f"{RESULT_LIST} {RESULT_LINK}, {NAME}", timeout=25000)
     except PlaywrightTimeout:
@@ -185,7 +206,7 @@ def search(page, category, country_code, country_name, want):
     if not page.locator(RESULT_LIST).count():  # one match: Google opened the business itself
         return [page.url] if "/maps/place/" in page.url else []
     links, still = [], 0
-    while len(links) < want and still < 5:
+    while len(links) < limit and still < 5:
         before = len(links)
         for href in page.eval_on_selector_all(f"{RESULT_LIST} {RESULT_LINK}", "els => els.map(a => a.href)"):
             if href not in links:
@@ -196,11 +217,12 @@ def search(page, category, country_code, country_name, want):
         page.locator(RESULT_LIST).first.hover()
         page.mouse.wheel(0, 4000)
         pause(page, 900, 1600)
-    return links[:want]
+    return links[:limit]
 
 
-def scrape(link, countries, quantity, per, headed=False):
+def scrape(link, countries, quantity, per, min_photos=0, topic="", headed=False):
     notes = []
+    per = max(per, min_photos)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not headed, executable_path=os.environ.get("CHROME_PATH") or None)
         ctx = browser.new_context(locale="en-GB", viewport={"width": 1400, "height": 1000})
@@ -210,39 +232,58 @@ def scrape(link, countries, quantity, per, headed=False):
         page = ctx.new_page()
         try:
             stage("Reading the business on Google Maps")
-            own = read_place(page, link, per)
+            own = open_place(page, link)
             if not own:
                 raise RuntimeError("Google Maps showed no business at that link. Use Share, Copy link on the business in Google Maps.")
-            if not own["category"]:
-                raise RuntimeError(f"Could not read the Google category of {own['name']}, so its competitors cannot be found")
-            competitors, seen = [], {own["place_id"]}
+            own["photos"] = gallery_photos(page, per)
+            what = topic.strip() or own["category"]
+            if not what:
+                raise RuntimeError(f"Could not read the Google category of {own['name']}. Add the business again with a service keyword.")
+            wanted = stems(what)
+            competitors, seen, seen_links = [], {own["place_id"]}, set()
             share = math.ceil(quantity / len(countries))
             for n, (code, name) in enumerate(countries):
                 want = min(share, quantity - len(competitors))
                 if want <= 0:
                     break
-                stage(f"Finding {own['category']} competitors in {name} (country {n + 1} of {len(countries)})")
-                got = 0
+                got, looked, other, few = 0, 0, 0, 0
                 try:
-                    links = search(page, own["category"], code, name, want + max(4, want // 3))
-                    for i, href in enumerate(links):
+                    # More searches are only run while the first one has not given enough competitors.
+                    for query in (f"{what} in {name}", f"{what} company {name}", f"best {what} {name}", f"{what} services {name}"):
                         if got >= want:
                             break
-                        stage(f"Reading competitors in {name}: {got} of {want} (business {len(competitors) + 1} of {quantity})")
-                        place = read_place(page, href, per)
-                        if not place or not place["photos"] or place["place_id"] in seen:
-                            continue
-                        seen.add(place["place_id"])
-                        place["country"] = code
-                        competitors.append(place)
-                        got += 1
+                        stage(f"Searching Google Maps for \"{query}\" (country {n + 1} of {len(countries)})")
+                        for href in listed(page, query, code):
+                            if got >= want:
+                                break
+                            key = href.split("?")[0]
+                            if key in seen_links:
+                                continue
+                            seen_links.add(key)
+                            looked += 1
+                            stage(f"{name}: {got} of {want} competitors found, checking listed business {looked}")
+                            place = open_place(page, href)
+                            if not place or place["place_id"] in seen:
+                                continue
+                            seen.add(place["place_id"])
+                            if not same_trade(place, own["category"], wanted):
+                                other += 1
+                                continue
+                            place["photos"] = gallery_photos(page, per)
+                            if len(place["photos"]) < max(1, min_photos):
+                                few += 1
+                                continue
+                            place["country"] = code
+                            competitors.append(place)
+                            got += 1
                 except Blocked:
                     notes.append(f"{code}: Google stopped answering (captcha) after {got} competitors")
                     break
                 except Exception as e:
                     notes.append(f"{code}: stopped after {got} competitors ({type(e).__name__})")
                 if got < want:
-                    notes.append(f"{code}: {got} competitors with photos found, {want} wanted")
+                    notes.append(f"{code}: {got} of {want} competitors found. {looked} listed businesses checked: "
+                                 f"{other} were another kind of business, {few} had fewer than {max(1, min_photos)} photos.")
             return {"own": own, "competitors": competitors, "notes": notes}
         finally:
             browser.close()
@@ -254,6 +295,8 @@ if __name__ == "__main__":
     ap.add_argument("--countries", required=True, help='e.g. "GB=United Kingdom;IE=Ireland"')
     ap.add_argument("--quantity", type=int, default=30, help="how many competitors in total")
     ap.add_argument("--per", type=int, default=40, help="most photos taken from one business")
+    ap.add_argument("--min-photos", type=int, default=0, help="skip competitors with fewer photos than this")
+    ap.add_argument("--topic", default="", help='what to search for instead of the Google category, e.g. "drainage"')
     ap.add_argument("--out", required=True, help="where to write the result JSON")
     ap.add_argument("--headed", action="store_true", help="show the browser")
     a = ap.parse_args()
@@ -261,7 +304,7 @@ if __name__ == "__main__":
     try:
         if not pairs:
             raise RuntimeError("No countries given")
-        result = scrape(a.link, [(c.strip().upper(), n.strip()) for c, n in pairs], a.quantity, a.per, a.headed)
+        result = scrape(a.link, [(c.strip().upper(), n.strip()) for c, n in pairs], a.quantity, a.per, a.min_photos, a.topic, a.headed)
     except Exception as e:
         print("ERROR: " + (str(e) if isinstance(e, (RuntimeError, Blocked)) else f"{type(e).__name__}: {str(e)[:200]}"), flush=True)
         sys.exit(1)
