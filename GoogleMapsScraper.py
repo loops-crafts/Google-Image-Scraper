@@ -24,6 +24,10 @@ Usage:
     python GoogleMapsScraper.py --link https://maps.app.goo.gl/... --countries "GB=United Kingdom;IE=Ireland" \
         --quantity 30 --per 40 --min-photos 30 --topic drainage --out result.json
 
+Fetching more later: --skip FILE names businesses already read (a JSON list of their Google Maps addresses, as
+given in "url" above). They are passed over, so every run brings new competitors. With --competitors-only the
+business's own photos are not collected again.
+
 Progress is printed as "STAGE: ..." lines, a failure as one "ERROR: ..." line with exit code 1.
 Set CHROME_PATH to use a Chromium that Playwright did not install itself. --headed shows the browser.
 
@@ -220,8 +224,9 @@ def listed(page, query, country_code, limit=MAX_LISTED):
     return links[:limit]
 
 
-def scrape(link, countries, quantity, per, min_photos=0, topic="", headed=False):
+def scrape(link, countries, quantity, per, min_photos=0, topic="", headed=False, skip=(), competitors_only=False):
     notes = []
+    done = {place_id(u) for u in skip if u}
     per = max(per, min_photos)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not headed, executable_path=os.environ.get("CHROME_PATH") or None)
@@ -235,18 +240,19 @@ def scrape(link, countries, quantity, per, min_photos=0, topic="", headed=False)
             own = open_place(page, link)
             if not own:
                 raise RuntimeError("Google Maps showed no business at that link. Use Share, Copy link on the business in Google Maps.")
-            own["photos"] = gallery_photos(page, per)
+            if not competitors_only:
+                own["photos"] = gallery_photos(page, per)
             what = topic.strip() or own["category"]
             if not what:
                 raise RuntimeError(f"Could not read the Google category of {own['name']}. Add the business again with a service keyword.")
             wanted = stems(what)
-            competitors, seen, seen_links = [], {own["place_id"]}, set()
+            competitors, seen, seen_links = [], {own["place_id"]} | done, set()
             share = math.ceil(quantity / len(countries))
             for n, (code, name) in enumerate(countries):
                 want = min(share, quantity - len(competitors))
                 if want <= 0:
                     break
-                got, looked, other, few = 0, 0, 0, 0
+                got, looked, other, few, had = 0, 0, 0, 0, 0
                 try:
                     # More searches are only run while the first one has not given enough competitors.
                     for query in (f"{what} in {name}", f"{what} company {name}", f"best {what} {name}", f"{what} services {name}"):
@@ -260,10 +266,16 @@ def scrape(link, countries, quantity, per, min_photos=0, topic="", headed=False)
                             if key in seen_links:
                                 continue
                             seen_links.add(key)
+                            if place_id(href) in done:  # read in an earlier run: not opened again
+                                had += 1
+                                continue
                             looked += 1
                             stage(f"{name}: {got} of {want} competitors found, checking listed business {looked}")
                             place = open_place(page, href)
-                            if not place or place["place_id"] in seen:
+                            if not place:
+                                continue
+                            if place["place_id"] in seen:
+                                had += place["place_id"] in done
                                 continue
                             seen.add(place["place_id"])
                             if not same_trade(place, own["category"], wanted):
@@ -283,7 +295,8 @@ def scrape(link, countries, quantity, per, min_photos=0, topic="", headed=False)
                     notes.append(f"{code}: stopped after {got} competitors ({type(e).__name__})")
                 if got < want:
                     notes.append(f"{code}: {got} of {want} competitors found. {looked} listed businesses checked: "
-                                 f"{other} were another kind of business, {few} had fewer than {max(1, min_photos)} photos.")
+                                 f"{other} were another kind of business, {few} had fewer than {max(1, min_photos)} photos."
+                                 + (f" {had} were already read before." if had else ""))
             return {"own": own, "competitors": competitors, "notes": notes}
         finally:
             browser.close()
@@ -297,6 +310,8 @@ if __name__ == "__main__":
     ap.add_argument("--per", type=int, default=40, help="most photos taken from one business")
     ap.add_argument("--min-photos", type=int, default=0, help="skip competitors with fewer photos than this")
     ap.add_argument("--topic", default="", help='what to search for instead of the Google category, e.g. "drainage"')
+    ap.add_argument("--skip", default="", help="JSON file: list of Google Maps addresses of businesses already read")
+    ap.add_argument("--competitors-only", action="store_true", help="do not collect the business's own photos")
     ap.add_argument("--out", required=True, help="where to write the result JSON")
     ap.add_argument("--headed", action="store_true", help="show the browser")
     a = ap.parse_args()
@@ -304,7 +319,8 @@ if __name__ == "__main__":
     try:
         if not pairs:
             raise RuntimeError("No countries given")
-        result = scrape(a.link, [(c.strip().upper(), n.strip()) for c, n in pairs], a.quantity, a.per, a.min_photos, a.topic, a.headed)
+        result = scrape(a.link, [(c.strip().upper(), n.strip()) for c, n in pairs], a.quantity, a.per, a.min_photos, a.topic, a.headed,
+                        json.load(open(a.skip)) if a.skip else (), a.competitors_only)
     except Exception as e:
         print("ERROR: " + (str(e) if isinstance(e, (RuntimeError, Blocked)) else f"{type(e).__name__}: {str(e)[:200]}"), flush=True)
         sys.exit(1)
