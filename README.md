@@ -50,3 +50,11 @@ Although it says so in the video, this program will not run through VSCode. It m
 This program will install an updated webdriver automatically. There is no need to install your own.
 
 ### Please like, subscribe, and share if you found my project helpful! 
+
+## Google Maps scraper (GoogleMapsScraper.py)
+Reads the photos of one Google Maps business and of its competitors: businesses listed for the same Google category in the countries you choose. It uses Playwright, not the Selenium setup above, and writes one JSON file with photo addresses; it downloads nothing itself.
+```
+pip install playwright && playwright install chromium
+python GoogleMapsScraper.py --link https://maps.app.goo.gl/... --countries "GB=United Kingdom;IE=Ireland" --quantity 30 --per 40 --out result.json
+```
+Used by the GMB Images page of the GBP Posts dashboard (gmb-poster's gmb_images.py). Everything tied to how Google Maps pages are built is in the SELECTORS block at the top of the file.
